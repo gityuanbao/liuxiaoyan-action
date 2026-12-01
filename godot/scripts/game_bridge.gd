@@ -1,6 +1,8 @@
 class_name GameBridge
 extends Node
 
+const MobileLayout=preload("res://scripts/mobile_ui.gd")
+
 signal updated(data: Dictionary, action: String)
 signal failed(message: String)
 var snapshot: Dictionary = {}
@@ -56,7 +58,7 @@ func request(action: String, payload: Dictionary = {}) -> void:
 		return
 	busy = true
 	action_pending = action
-	var error = client.request("http://127.0.0.1:%s/" % port, PackedStringArray(["Content-Type: application/json", "Authorization: Bearer " + token]), HTTPClient.METHOD_POST, JSON.stringify({"action": action, "payload": payload,"transport":"delta-v1","snapshot_sequence":snapshot_sequence}))
+	var error = client.request("http://127.0.0.1:%s/" % port, PackedStringArray(["Content-Type: application/json", "Authorization: Bearer " + token]), HTTPClient.METHOD_POST, JSON.stringify({"action": action, "payload": payload,"transport":"delta-v1","snapshot_sequence":snapshot_sequence,"phone_layout":MobileLayout.phone_window(get_window())}))
 	if error != OK:
 		busy = false
 		failed.emit("本地玩法连接失败。")

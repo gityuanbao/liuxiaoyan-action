@@ -18,22 +18,31 @@ const matchesPos=(w,pos)=>pos==='all'||({noun:/(^|[\s;；])n\./i,verb:/(^|[\s;�
 const cleanCard=card=>({...card,due:new Date(card.due),...(card.last_review?{last_review:new Date(card.last_review)}:{})});
 
 export class StudyPlanner {
-  constructor(path=null,now=()=>new Date()){
-    this.path=path;this.now=now;this.cache=null;this.memoryCache=null;this.dailyCache=null;
+  constructor(path=null,now=()=>new Date(),{stored,persist}={}){
+    this.path=path;this.now=now;this.persist=persist;this.cache=null;this.memoryCache=null;this.dailyCache=null;
     this.revision=0;this.selectionCache=new Map();this.selectionEpoch='';this.selectionProfile=null;
     this.data={version:1,settings:{source:'new',pos:'all',chapter:0,batch:10,goal:20,recall:false,planMode:'daily',answerMode:'spelling',difficulty:'all'},cards:{},days:{},evidence:{}};
-    if(path&&existsSync(path)){
-      const stored=JSON.parse(readFileSync(path,'utf8'));
-      if(stored.version!==1||!stored.cards||!stored.days)throw Error('学习计划文件无法识别，请保留备份后检查。');
+    if(stored===undefined&&path&&existsSync(path))stored=JSON.parse(readFileSync(path,'utf8'));
+    if(stored!==undefined){
+      if(stored?.version!==1||!stored.cards||!stored.days)throw Error('学习计划文件无法识别，请保留备份后检查。');
       this.data={...this.data,...stored,settings:{...this.data.settings,...stored.settings}};
     }
   }
-  save(){
+  write(data){
+    if(this.persist)this.persist(data);
+    else if(this.path){
+      mkdirSync(dirname(this.path),{recursive:true});
+      writeFileSync(this.path+'.tmp',JSON.stringify(data));renameSync(this.path+'.tmp',this.path);
+    }
+  }
+  replaceData(data){
+    this.data=data;
     this.revision++;this.selectionCache.clear();
     this.cache=null;this.memoryCache=null;this.dailyCache=null;
-    if(!this.path)return;
-    mkdirSync(dirname(this.path),{recursive:true});
-    writeFileSync(this.path+'.tmp',JSON.stringify(this.data));renameSync(this.path+'.tmp',this.path);
+  }
+  save(data){
+    this.write(data);
+    this.replaceData(data);
   }
   configure(p,profile){
     const s={...this.data.settings};
@@ -55,7 +64,7 @@ export class StudyPlanner {
       if(!(key==='batch'?[5,10,15]:[5,10,20,30]).includes(p[key]))throw Error('请选择支持的学习数量。');s[key]=p[key];
     }
     if(p.recall!==undefined)s.recall=!!p.recall;
-    this.data.settings=s;this.save();
+    this.save({...this.data,settings:s});
   }
   day(date=this.now()){
     const key=localDay(date);
@@ -76,14 +85,14 @@ export class StudyPlanner {
   checkIn(){
     const status=this.dayStatus();if(status.checked)return status;
     if(!status.ready)throw Error(`今天还需完成 ${status.goal-status.count} 个不同单词。`);
-    const key=localDay(this.now());this.data.days[key]={...this.day(),checked:true,goal:status.goal};this.save();return this.dayStatus();
+    const key=localDay(this.now()),day={...this.day(),checked:true,goal:status.goal};
+    this.save({...this.data,days:{...this.data.days,[key]:day}});return this.dayStatus();
   }
-  record(word,correct,assisted,context={}){
-    const now=this.now(),key=localDay(now),d=this.day(now);
+  record(word,correct,assisted,context={},commit){
+    const now=this.now(),key=localDay(now),d=structuredClone(this.day(now));
     d.attempts++;if(correct){d.correct++;if(!d.words.includes(word.id))d.words.push(word.id);}
-    this.data.days[key]=d;
     const previous=this.data.cards[word.id];
-    const evidence=this.data.evidence[word.id]??{independent:0,spaced:0,recallDays:[],history:[],unresolved:false};
+    const evidence=structuredClone(this.data.evidence[word.id]??{independent:0,spaced:0,recallDays:[],history:[],unresolved:false});
     const sameAttempt=!!context.attempt&&evidence.attempt===context.attempt;
     const elapsed=previous?now-new Date(previous.last_review):Infinity;
     const due=!previous||new Date(previous.due)<=now;
@@ -93,10 +102,11 @@ export class StudyPlanner {
     const rating=!correct||(assisted&&context.recall)?Rating.Again:choice||assisted?Rating.Hard:Rating.Good;
     // Copying cannot postpone a mature card; rapid corrections/retries are one review.
     const accepted=!sameAttempt&&(!previous||(rating===Rating.Again&&(previous.lastRating!==Rating.Again||elapsed>=60000))||((independent||recognized)&&due&&elapsed>=60000));
+    let card=previous;
     if(accepted){
-      const card=previous?cleanCard(previous):createEmptyCard(now);
-      const next=scheduler.repeat(card,now)[rating].card;
-      this.data.cards[word.id]={...next,lastRating:rating,word:word.word};
+      const oldCard=previous?cleanCard(previous):createEmptyCard(now);
+      const next=scheduler.repeat(oldCard,now)[rating].card;
+      card={...next,lastRating:rating,word:word.word};
       evidence.history.push({at:now.toISOString(),rating,independent,before:retention(previous,now),due:next.due});
       evidence.history=evidence.history.slice(-64);
       if(recognized){evidence.recognized=(evidence.recognized??0)+1;evidence.lastRecognition=now.toISOString();}
@@ -110,12 +120,16 @@ export class StudyPlanner {
     }
     if(!correct||(assisted&&context.recall))evidence.unresolved=true;
     if(context.attempt)evidence.attempt=context.attempt;
-    this.data.evidence[word.id]=evidence;
-    this.save();
-    const card=this.data.cards[word.id];
-    return {wordId:word.id,word:word.word,meaning:word.meaning,phonetic:word.phonetic??'',correct,independent,recognized,accepted,
+    const data={...this.data,days:{...this.data.days,[key]:d},evidence:{...this.data.evidence,[word.id]:evidence},
+      cards:accepted?{...this.data.cards,[word.id]:card}:this.data.cards};
+    const answer={wordId:word.id,word:word.word,meaning:word.meaning,phonetic:word.phonetic??'',correct,independent,recognized,accepted,
       kind:!correct?'wrong':recognized?'recognition':context.corrected?'corrected':independent?'recall':context.recall?'hinted':'copy',due:card.due,reviewIn:reviewDelay(card.due,now),
       message:choice?(correct?'辨认正确；还可用拼写检验记忆。':'看清正确答案，稍后再练这个词。'):!correct?'校对拼写后再试；稍后还会安排回忆。':!independent?'拼写正确；还需遮住答案独立回忆。':accepted?'独立回忆成功，复习时间已更新。':'本次拼写正确；原复习时间保留。'};
+    if(commit){
+      commit(data,answer);
+      this.replaceData(data);
+    }else this.save(data);
+    return answer;
   }
   selection(book,profile,overrides={}){
     const now=this.now(),s={...this.data.settings,...overrides};
