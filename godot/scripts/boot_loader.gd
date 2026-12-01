@@ -310,8 +310,8 @@ func _pump() -> void:
 		game.show_behind_parent=true
 		add_child(game)
 		move_child(game,0)
-		game.bridge.failed.connect(func(_message): _fail("学习记录暂时无法读取。重试不会清除已有进度。"))
-		if not game.error_text.is_empty(): _fail("学习记录暂时无法读取。重试不会清除已有进度。")
+		game.bridge.failed.connect(func(message): _fail(message))
+		if not game.error_text.is_empty(): _fail(game.error_text)
 
 func _process(delta: float) -> void:
 	if finished: return

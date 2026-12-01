@@ -18,10 +18,12 @@ const [duel, learning, expedition, data, words, growth, combat, notebook, audio,
 const FAVORITES_PAGE_SIZE=6;
 const favoriteBookWords=new Map(BOOKS.flatMap(book=>allBookWords(book.id).map(word=>[word.id,word])));
 export class Session {
-  constructor(savePath,{drawOnly=false}={}) {
+  constructor(savePath,{drawOnly=false,atomicStudy=false}={}) {
     this.savePath = savePath;
     this.drawOnly = drawOnly;
-    this.profile = savePath && existsSync(savePath) ? learning.parseBackup(readFileSync(savePath, 'utf8')) : learning.emptyProfile();
+    this.atomicStudy = atomicStudy;
+    const saved = savePath && existsSync(savePath) ? readFileSync(savePath, 'utf8') : null;
+    this.profile = saved!==null ? learning.parseBackup(saved) : learning.emptyProfile();
     this.customBookPath=savePath?savePath+'.custom-book.json':null;
     if(this.customBookPath&&existsSync(this.customBookPath)){
       const saved=JSON.parse(readFileSync(this.customBookPath,'utf8'));
@@ -34,7 +36,10 @@ export class Session {
       const stored=JSON.parse(readFileSync(savePath+'.books.json','utf8'));
       if(available(stored.selected))this.bookSettings={selected:stored.selected,recall:!!stored.recall};
     }
-    this.study=new StudyPlanner(savePath?savePath+'.study.json':null);
+    this.study=new StudyPlanner(savePath?savePath+'.study.json':null,undefined,atomicStudy?{
+      stored:saved===null?undefined:JSON.parse(saved).studyPlanner,
+      persist:data=>this.writeProfile(this.profile,data),
+    }:undefined);
     if(available(this.study.data.settings.selectedBook))this.bookSettings.selected=this.study.data.settings.selectedBook;
     const migrated=migrateProgression(migrateRecruitment(this.profile,this.study));
     if(migrated!==this.profile)this.save(migrated);
@@ -47,14 +52,18 @@ export class Session {
     this.hinted = false; this.wrong = false; this.chanting = false;
     this.heard = false; this.playing = false; this.paused = false; this.cooldown = 0;
   }
-  save(next,label='行动结算') {
-    next=recordWallet(this.profile,next,label,this.study?.now()??new Date());
-    if (this.savePath) {
-      mkdirSync(dirname(this.savePath), {recursive:true});
-      writeFileSync(this.savePath + '.tmp', JSON.stringify(next, null, 2));
-      renameSync(this.savePath + '.tmp', this.savePath);
-    }
-    this.profile = attachCustomBook(next,this.customBook);
+  writeProfile(profile,studyData){
+    if(!this.savePath)return;
+    mkdirSync(dirname(this.savePath),{recursive:true});
+    // One rename commits both the review schedule and the corresponding rewards.
+    const saved=this.atomicStudy?{...profile,studyPlanner:studyData}:profile;
+    writeFileSync(this.savePath+'.tmp',JSON.stringify(saved,null,2));
+    renameSync(this.savePath+'.tmp',this.savePath);
+  }
+  save(next,label='行动结算',studyData=this.study.data) {
+    next=recordWallet(this.profile,next,label,this.study.now());
+    this.writeProfile(next,studyData);
+    this.profile=attachCustomBook(next,this.customBook);
   }
   get word() { return this.mission?.item(this.index).word??this.pool[this.index % this.pool.length]; }
   get recalling() { return this.mission?this.mission.item(this.index).mode!=='learn':!!this.stage?.recall; }
@@ -167,8 +176,9 @@ export class Session {
     const s = this.state;
     if (!s?.outcome || this.result) return;
     const sentence = this.stage.lesson === 'sentence';
+    const kind=this.stage.bookMode?this.stage.lesson:data.EXPEDITION.find(stage=>stage.id===this.stage.id).lesson;
     const record = { ...(this.stage.bookMode?{}:{expedition: {stage:this.stage.id, hp:s.playerHp}}), id:this.id, avatar:s.avatar, companion:s.companion,
-      kind:this.stage.lesson, outcome:s.outcome, title:`${this.stage.region} · ${this.stage.name} · ${s.outcome === 'victory' ? '决斗胜利' : '决斗落败'}`,
+      kind, outcome:s.outcome, title:`${this.stage.region} · ${this.stage.name} · ${s.outcome === 'victory' ? '决斗胜利' : '决斗落败'}`,
       date:new Date().toISOString(), correct:s.hits, total:s.hits+s.mistakes, duration:Math.max(1,Math.round(s.elapsed/1000)),
       ultimates:s.ultimateUses, xp:(s.hits-s.ultimateUses)*(sentence?8:5)+s.ultimateUses*8+(s.outcome==='victory'?20:s.hits>0?5:0), words:[...this.attempts] };
     if(this.stage.bookMode){
@@ -203,15 +213,14 @@ export class Session {
         this.mission.choice=true;this.mission.answerMode=this.phoneMode;
       }
     }
-    let choiceAnswer=null;
+    let choiceAnswer=null,answeredChoice=null;
     if(action==='choose'){
       const q=this.choice();
       if(!q||q.token!==p.token)throw Error('题目已更新，请选择当前选项。');
       const selected=q.options.find(o=>o.id===p.option);
       if(!selected)throw Error('请选择当前题目的一个选项。');
       if(q.answered||this.stopped||this.state?.outcome||this.cooldown>0)return this.snapshot();
-      q.answered=true;q.selected=selected.id;q.correct=selected.correct;
-      choiceAnswer=selected;action='submit';p={text:selected.correct?this.expected:'__incorrect_choice__'};
+      answeredChoice=q;choiceAnswer=selected;action='submit';p={text:selected.correct?this.expected:'__incorrect_choice__'};
     }else if(action==='submit'&&this.choiceMode&&!this.chanting)throw Error('当前为选择题，请点选答案。');
     if (action === 'start') this.start(p.id);
     if (action === 'leaderboard_worship') {
@@ -298,20 +307,27 @@ export class Session {
     if (action === 'submit' && this.state && !this.state.outcome && !this.stopped && this.cooldown<=0 && p.text?.trim()) {
       const previous = this.state;
       const assisted = choiceAnswer?this.hinted:this.chanting || this.hinted || (this.stage.lesson !== 'listening' && !this.recalling);
-      this.state = this.chanting ? duel.castUltimate(previous,p.text) : duel.castWord(previous,p.text,this.expected,this.stage.lesson==='sentence'?'sentence':'word');
-      if(this.stage.bossMode)this.state=directorCast(previous,this.state,this.chanting);
-      const success = this.state.hits > previous.hits;
+      let next=this.chanting?duel.castUltimate(previous,p.text):duel.castWord(previous,p.text,this.expected,this.stage.lesson==='sentence'?'sentence':'word');
+      if(this.stage.bossMode)next=directorCast(previous,next,this.chanting);
+      const success=next.hits>previous.hits;
       if (!this.chanting) {
-        this.attempts.push({id:this.word.id, correct:success, hinted:!!choiceAnswer||assisted||this.wrong});
-        this.lastAnswer=this.study.record(this.word,success,assisted||this.wrong,{attempt:`${this.id}:${this.index}`,recall:!choiceAnswer&&(this.recalling||this.stage.lesson==='listening'),corrected:this.wrong,answerMode:choiceAnswer?this.stage.answerMode:'spelling'});
-        if(this.stage.bookMode){
-          const credited=(choiceAnswer?awardRecognition:awardRecall)(this.profile,this.word,this.lastAnswer,this.study.now(),this.state.avatar);
-          this.lastAnswer.reward=credited.reward;
-          if(credited.profile!==this.profile){
-            this.save(credited.profile,credited.reward.reason+' · '+this.word.word);
-            this.learningRewards.xp+=credited.reward.xp;this.learningRewards.coins+=credited.reward.coins;
-            this.learningRewards[credited.reward.kind==='new'?'newWords':'reviewWords']++;
-          }
+        const word=this.word;
+        let reward=null,credited=false;
+        const commitAnswer=(studyData,answer)=>{
+          const award=this.stage.bookMode?(choiceAnswer?awardRecognition:awardRecall)(this.profile,word,answer,this.study.now(),next.avatar):null;
+          reward=award?.reward;
+          const profile=award?.profile??this.profile;
+          credited=profile!==this.profile;
+          if(this.atomicStudy||credited)this.save(profile,reward?reward.reason+' · '+word.word:undefined,studyData);
+        };
+        this.lastAnswer=this.study.record(word,success,assisted||this.wrong,{attempt:`${this.id}:${this.index}`,recall:!choiceAnswer&&(this.recalling||this.stage.lesson==='listening'),corrected:this.wrong,answerMode:choiceAnswer?this.stage.answerMode:'spelling'},this.atomicStudy?commitAnswer:undefined);
+        if(!this.atomicStudy)commitAnswer(this.study.data,this.lastAnswer);
+        this.attempts.push({id:word.id,correct:success,hinted:!!choiceAnswer||assisted||this.wrong});
+        if(answeredChoice)Object.assign(answeredChoice,{answered:true,selected:choiceAnswer.id,correct:choiceAnswer.correct});
+        if(reward)this.lastAnswer.reward=reward;
+        if(credited){
+          this.learningRewards.xp+=reward.xp;this.learningRewards.coins+=reward.coins;
+          this.learningRewards[reward.kind==='new'?'newWords':'reviewWords']++;
         }
         if(this.mission){
           this.mission.record(this.index,this.lastAnswer);
@@ -322,6 +338,7 @@ export class Session {
         if((success||(choiceAnswer&&this.mission))&&this.lesson)this.lesson.completed++;
         if(choiceAnswer&&!success&&this.stage.bossMode)this.pool.push(this.word);
       }
+      this.state=next;
       if (success) { this.peak=Math.max(this.peak,this.state.combo); this.cooldown=this.chanting?850:this.stage.bossMode?DIRECTOR_RULES.feedbackMs:this.stage.studyMode?1600:420; this.cooldownKind=this.chanting?'ultimate':'word'; }
       else if (!this.chanting) this.wrong=true;
       if(choiceAnswer){this.cooldown=success?350:700;this.cooldownKind='word';}
